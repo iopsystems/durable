@@ -190,8 +190,22 @@ impl Storage for PgStorage {
         suspend_margin: PgInterval,
         now: DateTime<Utc>,
     ) -> sqlx::Result<PgQueryResult> {
+        // The selected worker is locked so that it cannot be deleted before
+        // this statement commits, which would violate the foreign key on
+        // running_on. Workers that are already being deleted are skipped.
+        //
+        // Tasks are locked in id order so that this doesn't deadlock with
+        // unwedge_stuck_notifications.
         sqlx::query!(
             "
+            WITH selected AS (
+                SELECT id
+                 FROM durable.task
+                WHERE state = 'suspended'
+                  AND wakeup_at <= ($2::timestamptz - $1::interval)
+                ORDER BY id ASC
+                FOR NO KEY UPDATE
+            )
             UPDATE durable.task
               SET state = 'ready',
                   wakeup_at = NULL,
@@ -200,9 +214,10 @@ impl Storage for PgStorage {
                      FROM durable.worker
                     ORDER BY random() + task.id
                     LIMIT 1
+                    FOR KEY SHARE SKIP LOCKED
                   )
-            WHERE state = 'suspended'
-              AND wakeup_at <= ($2::timestamptz - $1::interval)
+             FROM selected
+            WHERE selected.id = task.id
             ",
             suspend_margin,
             now
@@ -256,17 +271,27 @@ impl Storage for PgStorage {
         &self,
         conn: &mut PgConnection,
     ) -> sqlx::Result<PgQueryResult> {
+        // Tasks are locked in id order so that this doesn't deadlock with
+        // wake_suspended_tasks.
         sqlx::query!(
             r#"
+            WITH selected AS (
+                SELECT id
+                 FROM durable.task
+                WHERE state = 'suspended'
+                  AND EXISTS((
+                    SELECT task_id
+                     FROM durable.notification
+                    WHERE task_id = task.id
+                      AND created_at < NOW() - '10 minutes'::interval
+                  ))
+                ORDER BY id ASC
+                FOR NO KEY UPDATE
+            )
             UPDATE durable.task
               SET state = 'ready'
-            WHERE state = 'suspended'
-              AND EXISTS((
-                SELECT task_id
-                 FROM durable.notification
-                WHERE task_id = task.id
-                  AND created_at < NOW() - '10 minutes'::interval
-              ))
+             FROM selected
+            WHERE selected.id = task.id
             "#
         )
         .execute(&mut *conn)
