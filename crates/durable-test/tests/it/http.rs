@@ -22,8 +22,10 @@ async fn respond(mut stream: TcpStream) -> anyhow::Result<()> {
         b"a\0b"
     };
 
+    // The filename is raw UTF-8, which is not a visible ASCII header value.
     let head = format!(
-        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-disposition: attachment; \
+         filename=\"é.png\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -33,8 +35,8 @@ async fn respond(mut stream: TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Binary response bodies need to survive both the initial request and being
-/// replayed from the event log.
+/// Binary response bodies and headers need to survive both the initial request
+/// and being replayed from the event log.
 #[sqlx::test]
 async fn binary_response_body(pool: sqlx::PgPool) -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
