@@ -823,3 +823,101 @@ async fn leader_sleeps_until_suspended_task_is_due(pool: sqlx::PgPool) -> anyhow
     guard.handle().shutdown();
     Ok(())
 }
+
+/// Test that a worker takes over the leader's duties once the previous leader
+/// is gone.
+///
+/// Scenario: a worker crashed without deleting its row and is still the leader
+/// when a new worker starts up. A suspended task is already due, but the new
+/// worker must leave it alone while it isn't the leader. Once the crashed
+/// worker's heartbeat expires the new worker deletes its row, becomes the
+/// leader, and must then wake the task.
+#[sqlx::test]
+async fn new_leader_wakes_suspended_tasks(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    let heartbeat_timeout = Duration::from_secs(120);
+    let start: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&pool).await?;
+
+    let scheduler = Arc::new(DstScheduler::new(42));
+    let clock = Arc::new(DstClock::new(start));
+    let entropy = Arc::new(DstEntropy::new(42));
+
+    let config = Config::new()
+        .heartbeat_timeout(heartbeat_timeout)
+        .suspend_margin(Duration::from_secs(1))
+        .suspend_timeout(Duration::from_secs(1));
+
+    let dead_worker: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.worker(started_at, heartbeat_at)
+         VALUES ($1 - interval '1 hour', $1)
+         RETURNING id",
+    )
+    .bind(start)
+    .fetch_one(&pool)
+    .await?;
+
+    // The task never runs, so it does not need a valid program.
+    let wasm_id: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.wasm(hash, wasm) VALUES ('\\x00'::bytea, '\\x00'::bytea) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO durable.task(name, state, wakeup_at, wasm, data)
+         VALUES ('dst-new-leader', 'suspended', $1 - interval '1 hour', $2, 'null')",
+    )
+    .bind(start)
+    .bind(wasm_id)
+    .execute(&pool)
+    .await?;
+
+    let guard = durable_test::spawn_worker_with_dst(
+        pool.clone(),
+        config,
+        scheduler.clone(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .await?;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::LeaderChanged { new_leader } if *new_leader == dead_worker),
+        ),
+    )
+    .await
+    .expect("the crashed worker should still be the leader at startup");
+
+    // Give the background loops time to go to sleep as a non-leader.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !scheduler
+            .acquires()
+            .iter()
+            .any(|c| matches!(c, Component::Leader { .. })),
+        "the new worker should not act as the leader yet"
+    );
+
+    // Expire the crashed worker. This is well short of the hour that a
+    // non-leader sleeps for, so only the leader change can wake the new leader.
+    clock.advance(heartbeat_timeout + Duration::from_secs(2));
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::LeaderChanged { new_leader } if *new_leader != dead_worker),
+        ),
+    )
+    .await
+    .expect("the new worker should be elected leader");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(|e| matches!(e, ScheduleEvent::TasksWoken { count: 1 })),
+    )
+    .await
+    .expect("the new leader should wake the suspended task");
+
+    guard.handle().shutdown();
+    Ok(())
+}
