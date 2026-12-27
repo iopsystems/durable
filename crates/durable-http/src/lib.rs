@@ -132,6 +132,7 @@ pub struct Request {
     #[serde(with = "http_serde_ext::header_map")]
     headers: HeaderMap,
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "bytes_or_string::option"
     )]
@@ -695,6 +696,8 @@ impl fmt::Display for BindingsError {
     }
 }
 
+/// Serialize bytes as a string, if possible, or as a sequence of bytes
+/// otherwise.
 mod bytes_or_string {
     use serde::{de, Deserializer, Serializer};
 
@@ -703,8 +706,10 @@ mod bytes_or_string {
         S: Serializer,
     {
         match std::str::from_utf8(data) {
-            Ok(data) => ser.serialize_str(data),
-            Err(_) => ser.serialize_bytes(data),
+            // Events are stored as jsonb and postgres does not support NUL
+            // characters within jsonb strings.
+            Ok(data) if !data.contains('\0') => ser.serialize_str(data),
+            _ => ser.serialize_bytes(data),
         }
     }
 
@@ -734,6 +739,19 @@ mod bytes_or_string {
             {
                 Ok(v.to_vec())
             }
+
+            // serde_json serializes bytes as an array of numbers.
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some(byte) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+
+                Ok(bytes)
+            }
         }
 
         de.deserialize_any(Visitor)
@@ -746,7 +764,7 @@ mod bytes_or_string {
         struct BorrowedBytes<'a>(#[serde(serialize_with = "super::serialize")] &'a [u8]);
 
         #[derive(Deserialize)]
-        struct OwnedBytes(#[serde(serialize_with = "super::deserialize")] Vec<u8>);
+        struct OwnedBytes(#[serde(deserialize_with = "super::deserialize")] Vec<u8>);
 
         pub fn serialize<S>(data: &Option<Vec<u8>>, ser: S) -> Result<S::Ok, S::Error>
         where
@@ -816,6 +834,46 @@ fn replace_headers(dst: &mut HeaderMap, src: HeaderMap) {
                 Some(ref mut entry) => entry.append(value),
                 None => unreachable!("HeaderMap::into_iter yielded None first"),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODIES: &[&[u8]] = &[b"", b"text", "é€😀".as_bytes(), b"\xff\x00\xfe", b"a\0b"];
+
+    #[test]
+    fn response_body_roundtrip() {
+        for &body in BODIES {
+            let response = Response {
+                url: Url::parse("http://example.com").unwrap(),
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: body.to_vec(),
+            };
+
+            let json = serde_json::to_string(&response).unwrap();
+            // Postgres rejects NUL characters within jsonb strings.
+            assert!(!json.contains("\\u0000"), "{json}");
+
+            let response: Response = serde_json::from_str(&json).unwrap();
+            assert_eq!(response.body(), body);
+        }
+    }
+
+    #[test]
+    fn request_body_roundtrip() {
+        let bodies = BODIES.iter().map(|body| Some(body.to_vec()));
+
+        for body in bodies.chain([None]) {
+            let mut request = Request::new(Method::POST, Url::parse("http://example.com").unwrap());
+            *request.body_mut() = body.clone();
+
+            let json = serde_json::to_string(&request).unwrap();
+            let request: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(request.body(), body.as_ref());
         }
     }
 }
