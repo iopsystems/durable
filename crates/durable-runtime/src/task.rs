@@ -803,13 +803,14 @@ fn truncate_to_prev_char_boundary(s: &str, len: usize) -> &str {
     let lower_bound = len.saturating_sub(3);
     let bytes = s.as_bytes();
 
-    let new_index = bytes[lower_bound..=len]
+    // Note that this is relative to lower_bound.
+    let offset = bytes[lower_bound..=len]
         .iter()
         .copied()
         .rposition(|b| !(128..192).contains(&b))
         .unwrap();
 
-    &s[..new_index]
+    &s[..lower_bound + offset]
 }
 
 impl Deref for Task {
@@ -823,5 +824,38 @@ impl Deref for Task {
 impl DerefMut for Task {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_to_prev_char_boundary;
+
+    #[test]
+    fn truncate_ascii() {
+        let s = "hello world";
+
+        assert_eq!(truncate_to_prev_char_boundary(s, 0), "");
+        assert_eq!(truncate_to_prev_char_boundary(s, 2), "he");
+        assert_eq!(truncate_to_prev_char_boundary(s, 8), "hello wo");
+        assert_eq!(truncate_to_prev_char_boundary(s, s.len()), s);
+        assert_eq!(truncate_to_prev_char_boundary(s, 100), s);
+        assert_eq!(truncate_to_prev_char_boundary("", 0), "");
+    }
+
+    #[test]
+    fn truncate_multibyte() {
+        // Chars that are 1, 2, 3, and 4 bytes long, in various positions.
+        for s in ["aé€😀", "😀€éa", "éééé", "€€€€", "😀😀😀😀"] {
+            for len in 0..=s.len() {
+                let expected = (0..=len).rev().find(|&i| s.is_char_boundary(i)).unwrap();
+
+                assert_eq!(
+                    truncate_to_prev_char_boundary(s, len),
+                    &s[..expected],
+                    "truncating {s:?} to {len} bytes"
+                );
+            }
+        }
     }
 }
