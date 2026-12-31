@@ -331,6 +331,26 @@ impl Storage for PgStorage {
         .await
     }
 
+    async fn has_claimable_tasks(
+        &self,
+        conn: &mut PgConnection,
+        worker_id: i64,
+    ) -> sqlx::Result<bool> {
+        sqlx::query_scalar!(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                 FROM durable.task
+                WHERE (state IN ('ready', 'active') AND running_on IS NULL)
+                   OR (state = 'ready' AND running_on = $1)
+            ) as "exists!"
+            "#,
+            worker_id
+        )
+        .fetch_one(&mut *conn)
+        .await
+    }
+
     async fn release_owned_ready_tasks(
         &self,
         conn: &mut PgConnection,

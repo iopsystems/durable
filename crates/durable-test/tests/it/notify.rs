@@ -327,8 +327,23 @@ async fn notify_wait_timeout_after_suspend(pool: sqlx::PgPool) -> anyhow::Result
 /// and nothing wakes it until the stuck-notification sweep.
 #[sqlx::test]
 async fn notify_uncommitted_during_suspend(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    test_notify_uncommitted_during_suspend(pool, "notify-wait.wasm", "notification").await
+}
+
+/// The same as [`notify_uncommitted_during_suspend`] but for a task that is
+/// waiting with a timeout.
+#[sqlx::test]
+async fn notify_uncommitted_during_suspend_timeout(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    test_notify_uncommitted_during_suspend(pool, "notify-wait-timeout-wakeup.wasm", "wakeup").await
+}
+
+async fn test_notify_uncommitted_during_suspend(
+    pool: sqlx::PgPool,
+    binary: &str,
+    event: &str,
+) -> anyhow::Result<()> {
     let client = DurableClient::new(pool.clone())?;
-    let program = crate::load_binary(&client, "notify-wait.wasm").await?;
+    let program = crate::load_binary(&client, binary).await?;
     let task = client
         .launch(
             "notify uncommitted test",
@@ -339,7 +354,7 @@ async fn notify_uncommitted_during_suspend(pool: sqlx::PgPool) -> anyhow::Result
 
     // Insert the notification but leave the transaction open.
     let mut tx = pool.begin().await?;
-    task.notify_with("notification", &(), &mut *tx).await?;
+    task.notify_with(event, &(), &mut *tx).await?;
 
     // A zero suspend timeout sends the worker straight to the suspend path.
     let _guard = durable_test::spawn_worker_with(
@@ -392,6 +407,103 @@ async fn notify_uncommitted_during_suspend(pool: sqlx::PgPool) -> anyhow::Result
     let status = timeout(Duration::from_secs(30), task.wait(&client))
         .await
         .context("task was not woken by a notification committed during its suspend")??;
+    assert!(status.success());
+
+    Ok(())
+}
+
+/// A second notification whose transaction commits slowly must not stop the
+/// worker from running a task that the first one woke.
+///
+/// The second insert's trigger locks the task row even though the task is
+/// already ready, so the worker skips the row when it handles the event from
+/// the first commit. The second commit emits no task event, which means that
+/// the worker has to come back to the skipped task without being told to.
+#[sqlx::test]
+async fn notify_locked_during_claim(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    let client = DurableClient::new(pool.clone())?;
+    let program = crate::load_binary(&client, "notify-wait.wasm").await?;
+    let task = client
+        .launch("notify locked test", &program, &serde_json::json!(null))
+        .await?;
+
+    let _guard = durable_test::spawn_worker_with(
+        pool.clone(),
+        Config::new()
+            .suspend_margin(Duration::ZERO)
+            .suspend_timeout(Duration::ZERO),
+    )
+    .await?;
+
+    let suspended = async {
+        loop {
+            let state: String =
+                sqlx::query_scalar("SELECT state::text FROM durable.task WHERE id = $1")
+                    .bind(task.id())
+                    .fetch_one(&pool)
+                    .await?;
+
+            if state == "suspended" {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        anyhow::Ok(())
+    };
+
+    timeout(Duration::from_secs(30), suspended)
+        .await
+        .context("task failed to suspend itself within 30s")??;
+
+    // The first notification marks the task as ready, but doesn't commit yet.
+    let mut first = pool.begin().await?;
+    task.notify_with("first", &(), &mut *first).await?;
+
+    // The second then has to wait for the first to release the task row.
+    let mut second = pool.begin().await?;
+    let second_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *second)
+        .await?;
+
+    let commit_first = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                .bind(second_pid)
+                .fetch_one(&pool)
+                .await?;
+
+            if blocked {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        first.commit().await?;
+        anyhow::Ok(())
+    };
+
+    let notify_second = async {
+        task.notify_with("second", &(), &mut *second).await?;
+        anyhow::Ok(())
+    };
+
+    timeout(Duration::from_secs(30), async {
+        tokio::try_join!(commit_first, notify_second)
+    })
+    .await
+    .context("the second notification never waited on the first")??;
+
+    // Give the worker time to respond to the first commit while the row is
+    // still locked.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    second.commit().await?;
+
+    let status = timeout(Duration::from_secs(15), task.wait(&client))
+        .await
+        .context("worker never went back for the task that it skipped")??;
     assert!(status.success());
 
     Ok(())
