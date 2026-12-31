@@ -769,16 +769,16 @@ async fn leader_sleeps_until_suspended_task_is_due(pool: sqlx::PgPool) -> anyhow
     };
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while leader_count() == 0 {
+        while leader_count() < 2 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("leader should run within 5 seconds");
+    .expect("leader should run twice within 5 seconds");
 
-    // With the clock frozen the leader should go to sleep after its first
-    // pass, plus perhaps one more as the leader id is loaded at startup. If
-    // it computed the wrong delay it would spin and acquire many times here.
+    // The leader runs once at startup and then again when the event loop
+    // reloads the leader id. With the clock frozen it should then go to sleep.
+    // If it computed the wrong delay it would spin and acquire many times here.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let before = leader_count();
     assert!(
@@ -819,6 +819,209 @@ async fn leader_sleeps_until_suspended_task_is_due(pool: sqlx::PgPool) -> anyhow
         .fetch_one(&pool)
         .await?;
     assert_ne!(state, "suspended", "task should no longer be suspended");
+
+    guard.handle().shutdown();
+    Ok(())
+}
+
+/// Test that a worker takes over the leader's duties once the previous leader
+/// is gone.
+///
+/// Scenario: a worker crashed without deleting its row and is still the leader
+/// when a new worker starts up. A suspended task is already due, but the new
+/// worker must leave it alone while it isn't the leader. Once the crashed
+/// worker's heartbeat expires the new worker deletes its row, becomes the
+/// leader, and must then wake the task.
+#[sqlx::test]
+async fn new_leader_wakes_suspended_tasks(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    let heartbeat_timeout = Duration::from_secs(120);
+    let start: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&pool).await?;
+
+    let scheduler = Arc::new(DstScheduler::new(42));
+    let clock = Arc::new(DstClock::new(start));
+    let entropy = Arc::new(DstEntropy::new(42));
+
+    let config = Config::new()
+        .heartbeat_timeout(heartbeat_timeout)
+        .suspend_margin(Duration::from_secs(1))
+        .suspend_timeout(Duration::from_secs(1));
+
+    let dead_worker: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.worker(started_at, heartbeat_at)
+         VALUES ($1 - interval '1 hour', $1)
+         RETURNING id",
+    )
+    .bind(start)
+    .fetch_one(&pool)
+    .await?;
+
+    // The task never runs, so it does not need a valid program.
+    let wasm_id: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.wasm(hash, wasm) VALUES ('\\x00'::bytea, '\\x00'::bytea) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO durable.task(name, state, wakeup_at, wasm, data)
+         VALUES ('dst-new-leader', 'suspended', $1 - interval '1 hour', $2, 'null')",
+    )
+    .bind(start)
+    .bind(wasm_id)
+    .execute(&pool)
+    .await?;
+
+    let guard = durable_test::spawn_worker_with_dst(
+        pool.clone(),
+        config,
+        scheduler.clone(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .await?;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::LeaderChanged { new_leader } if *new_leader == dead_worker),
+        ),
+    )
+    .await
+    .expect("the crashed worker should still be the leader at startup");
+
+    // Give the background loops time to go to sleep as a non-leader.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !scheduler
+            .acquires()
+            .iter()
+            .any(|c| matches!(c, Component::Leader { .. })),
+        "the new worker should not act as the leader yet"
+    );
+
+    // Expire the crashed worker. This is well short of the hour that a
+    // non-leader sleeps for, so only the leader change can wake the new leader.
+    clock.advance(heartbeat_timeout + Duration::from_secs(2));
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::LeaderChanged { new_leader } if *new_leader != dead_worker),
+        ),
+    )
+    .await
+    .expect("the new worker should be elected leader");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(|e| matches!(e, ScheduleEvent::TasksWoken { count: 1 })),
+    )
+    .await
+    .expect("the new leader should wake the suspended task");
+
+    guard.handle().shutdown();
+    Ok(())
+}
+
+/// Test that a new leader survives another worker leaving the cluster while it
+/// is waking up suspended tasks.
+///
+/// Scenario: the old leader is deleted while the deletion of a third worker is
+/// still in progress. The new leader must not assign tasks to the worker that
+/// is going away, since that would violate the foreign key on `running_on` and
+/// shut down the new leader.
+#[sqlx::test]
+async fn new_leader_skips_departing_worker(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    const TASKS: i64 = 20;
+
+    let start: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT NOW()").fetch_one(&pool).await?;
+
+    let scheduler = Arc::new(DstScheduler::new(42));
+    let clock = Arc::new(DstClock::new(start));
+    let entropy = Arc::new(DstEntropy::new(42));
+
+    let config = Config::new()
+        .max_tasks(0)
+        .suspend_margin(Duration::from_secs(1))
+        .suspend_timeout(Duration::from_secs(1));
+
+    let old_leader: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.worker(started_at, heartbeat_at)
+         VALUES ($1 - interval '1 hour', $1)
+         RETURNING id",
+    )
+    .bind(start)
+    .fetch_one(&pool)
+    .await?;
+
+    // The tasks never run, so they do not need a valid program.
+    let wasm_id: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.wasm(hash, wasm) VALUES ('\\x00'::bytea, '\\x00'::bytea) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO durable.task(name, state, wakeup_at, wasm, data)
+         SELECT 'dst-departing', 'suspended', $1 - interval '1 hour', $2, 'null'
+          FROM generate_series(1, $3)",
+    )
+    .bind(start)
+    .bind(wasm_id)
+    .bind(TASKS)
+    .execute(&pool)
+    .await?;
+
+    let guard = durable_test::spawn_worker_with_dst(
+        pool.clone(),
+        config,
+        scheduler.clone(),
+        clock.clone(),
+        entropy.clone(),
+    )
+    .await?;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::LeaderChanged { new_leader } if *new_leader == old_leader),
+        ),
+    )
+    .await
+    .expect("the old leader should still be the leader at startup");
+
+    let departing: i64 =
+        sqlx::query_scalar("INSERT INTO durable.worker(heartbeat_at) VALUES ($1) RETURNING id")
+            .bind(start)
+            .fetch_one(&pool)
+            .await?;
+
+    // Leave the deletion uncommitted while the new leader takes over.
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM durable.worker WHERE id = $1")
+        .bind(departing)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM durable.worker WHERE id = $1")
+        .bind(old_leader)
+        .execute(&pool)
+        .await?;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        scheduler.wait_for_event(
+            |e| matches!(e, ScheduleEvent::TasksWoken { count } if *count == TASKS as u64),
+        ),
+    )
+    .await
+    .expect("the new leader should wake the tasks without waiting for the departing worker");
+
+    let assigned: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM durable.task WHERE running_on = $1")
+            .bind(departing)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(assigned, 0, "tasks were assigned to the departing worker");
+
+    tx.commit().await?;
 
     guard.handle().shutdown();
     Ok(())
