@@ -239,8 +239,8 @@ impl Task {
             .fetch_optional(&mut listener)
             .await?;
 
-            match state.as_ref().map(|r| r.state.as_str()) {
-                Some("complete" | "failure") => done = true,
+            match state.as_ref().map(|r| TaskState::from_str(&r.state)) {
+                Some(TaskState::Complete | TaskState::Failed) => done = true,
                 Some(_) => (),
                 None => {
                     return Err(ErrorImpl::NonexistantTaskId(self.id()))?;
@@ -294,7 +294,10 @@ impl Task {
                 .await?
                 .state;
 
-                if state == "complete" || state == "failure" {
+                if matches!(
+                    TaskState::from_str(&state),
+                    TaskState::Complete | TaskState::Failed
+                ) {
                     done = true;
                 }
             }

@@ -129,9 +129,10 @@ pub struct Request {
     #[serde(with = "http_serde_ext::method")]
     method: Method,
     url: Url,
-    #[serde(with = "http_serde_ext::header_map")]
+    #[serde(with = "header_map")]
     headers: HeaderMap,
     #[serde(
+        default,
         skip_serializing_if = "Option::is_none",
         with = "bytes_or_string::option"
     )]
@@ -205,7 +206,7 @@ pub struct Response {
     url: Url,
     #[serde(with = "http_serde_ext::status_code")]
     status: StatusCode,
-    #[serde(with = "http_serde_ext::header_map")]
+    #[serde(with = "header_map")]
     headers: HeaderMap,
     #[serde(with = "bytes_or_string")]
     body: Vec<u8>,
@@ -695,6 +696,8 @@ impl fmt::Display for BindingsError {
     }
 }
 
+/// Serialize bytes as a string, if possible, or as a sequence of bytes
+/// otherwise.
 mod bytes_or_string {
     use serde::{de, Deserializer, Serializer};
 
@@ -703,8 +706,10 @@ mod bytes_or_string {
         S: Serializer,
     {
         match std::str::from_utf8(data) {
-            Ok(data) => ser.serialize_str(data),
-            Err(_) => ser.serialize_bytes(data),
+            // Events are stored as jsonb and postgres does not support NUL
+            // characters within jsonb strings.
+            Ok(data) if !data.contains('\0') => ser.serialize_str(data),
+            _ => ser.serialize_bytes(data),
         }
     }
 
@@ -734,6 +739,19 @@ mod bytes_or_string {
             {
                 Ok(v.to_vec())
             }
+
+            // serde_json serializes bytes as an array of numbers.
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
+                while let Some(byte) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+
+                Ok(bytes)
+            }
         }
 
         de.deserialize_any(Visitor)
@@ -746,7 +764,7 @@ mod bytes_or_string {
         struct BorrowedBytes<'a>(#[serde(serialize_with = "super::serialize")] &'a [u8]);
 
         #[derive(Deserialize)]
-        struct OwnedBytes(#[serde(serialize_with = "super::deserialize")] Vec<u8>);
+        struct OwnedBytes(#[serde(deserialize_with = "super::deserialize")] Vec<u8>);
 
         pub fn serialize<S>(data: &Option<Vec<u8>>, ser: S) -> Result<S::Ok, S::Error>
         where
@@ -762,6 +780,91 @@ mod bytes_or_string {
             let data: Option<OwnedBytes> = Deserialize::deserialize(de)?;
             Ok(data.map(|bytes| bytes.0))
         }
+    }
+}
+
+/// Serialize a [`HeaderMap`] as a map of header names to values.
+///
+/// This is the same representation as used by [`http_serde_ext::header_map`],
+/// except that it also supports header values that are not visible ASCII.
+///
+/// A header with a single value is stored as just a string while one with
+/// multiple values is stored as a sequence. Values that are not UTF-8 are
+/// stored as a sequence of bytes and always use the multiple value form so that
+/// they are not ambiguous.
+mod header_map {
+    use std::collections::BTreeMap;
+
+    use http::{HeaderMap, HeaderName, HeaderValue};
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    struct BorrowedValue<'a>(
+        #[serde(serialize_with = "super::bytes_or_string::serialize")] &'a [u8],
+    );
+
+    #[derive(Deserialize)]
+    struct OwnedValue(#[serde(deserialize_with = "super::bytes_or_string::deserialize")] Vec<u8>);
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum BorrowedValues<'a> {
+        One(&'a str),
+        Many(Vec<BorrowedValue<'a>>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OwnedValues {
+        One(String),
+        Many(Vec<OwnedValue>),
+    }
+
+    pub fn serialize<S>(headers: &HeaderMap, ser: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        ser.collect_map(headers.keys().map(|name| {
+            let values: Vec<_> = headers
+                .get_all(name)
+                .iter()
+                .map(|value| BorrowedValue(value.as_bytes()))
+                .collect();
+
+            let values = match &*values {
+                [value] => match std::str::from_utf8(value.0) {
+                    Ok(value) => BorrowedValues::One(value),
+                    Err(_) => BorrowedValues::Many(values),
+                },
+                _ => BorrowedValues::Many(values),
+            };
+
+            (name.as_str(), values)
+        }))
+    }
+
+    pub fn deserialize<'de, D>(de: D) -> Result<HeaderMap, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries: BTreeMap<String, OwnedValues> = Deserialize::deserialize(de)?;
+        let mut headers = HeaderMap::with_capacity(entries.len());
+
+        for (name, values) in entries {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(Error::custom)?;
+            let values = match values {
+                OwnedValues::One(value) => vec![value.into_bytes()],
+                OwnedValues::Many(values) => values.into_iter().map(|value| value.0).collect(),
+            };
+
+            for value in values {
+                let value = HeaderValue::from_bytes(&value).map_err(Error::custom)?;
+                headers.append(name.clone(), value);
+            }
+        }
+
+        Ok(headers)
     }
 }
 
@@ -817,5 +920,87 @@ fn replace_headers(dst: &mut HeaderMap, src: HeaderMap) {
                 None => unreachable!("HeaderMap::into_iter yielded None first"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODIES: &[&[u8]] = &[b"", b"text", "é€😀".as_bytes(), b"\xff\x00\xfe", b"a\0b"];
+
+    #[test]
+    fn response_body_roundtrip() {
+        for &body in BODIES {
+            let response = Response {
+                url: Url::parse("http://example.com").unwrap(),
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: body.to_vec(),
+            };
+
+            let json = serde_json::to_string(&response).unwrap();
+            // Postgres rejects NUL characters within jsonb strings.
+            assert!(!json.contains("\\u0000"), "{json}");
+
+            let response: Response = serde_json::from_str(&json).unwrap();
+            assert_eq!(response.body(), body);
+        }
+    }
+
+    #[test]
+    fn request_body_roundtrip() {
+        let bodies = BODIES.iter().map(|body| Some(body.to_vec()));
+
+        for body in bodies.chain([None]) {
+            let mut request = Request::new(Method::POST, Url::parse("http://example.com").unwrap());
+            *request.body_mut() = body.clone();
+
+            let json = serde_json::to_string(&request).unwrap();
+            let request: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(request.body(), body.as_ref());
+        }
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct Headers(#[serde(with = "header_map")] HeaderMap);
+
+    fn headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.append("single", HeaderValue::from_static("value"));
+        headers.append("multiple", HeaderValue::from_static("a"));
+        headers.append("multiple", HeaderValue::from_static("b"));
+        headers
+    }
+
+    #[test]
+    fn header_map_roundtrip() {
+        let mut headers = headers();
+        for (name, value) in [
+            ("empty", b"".as_slice()),
+            ("utf8", "filename=\"é.pdf\"".as_bytes()),
+            ("latin1", b"filename=\"\xe9.pdf\""),
+            ("mixed", b"ascii"),
+            ("mixed", b"\xe9"),
+        ] {
+            headers.append(name, HeaderValue::from_bytes(value).unwrap());
+        }
+
+        let json = serde_json::to_string(&Headers(headers.clone())).unwrap();
+        let result: Headers = serde_json::from_str(&json).unwrap();
+        assert_eq!(result.0, headers);
+    }
+
+    /// Existing events were recorded using http_serde_ext.
+    #[test]
+    fn header_map_format_is_unchanged() {
+        #[derive(Serialize)]
+        struct Original(#[serde(with = "http_serde_ext::header_map")] HeaderMap);
+
+        let json = serde_json::to_value(Original(headers())).unwrap();
+        assert_eq!(serde_json::to_value(Headers(headers())).unwrap(), json);
+
+        let result: Headers = serde_json::from_value(json).unwrap();
+        assert_eq!(result.0, headers());
     }
 }

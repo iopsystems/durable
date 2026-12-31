@@ -5,6 +5,8 @@ use durable_client::{DurableClient, Program, ProgramOptions};
 
 mod basic;
 mod dst_notify;
+mod http;
+mod logs;
 mod notify;
 mod orphaned;
 mod shutdown;
