@@ -172,6 +172,10 @@ pub(crate) trait Storage: Send + Sync + 'static {
     ) -> sqlx::Result<bool>;
 
     /// Used when a worker hits its capacity before committing a claim.
+    ///
+    /// Tasks whose rows are locked by another transaction are left as they are.
+    /// They remain assigned to `worker_id`, which will claim them once it has
+    /// capacity again.
     async fn release_owned_ready_tasks(
         &self,
         conn: &mut PgConnection,

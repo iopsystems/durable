@@ -1193,6 +1193,7 @@ name = "durable-test"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "ctor",
  "dotenvy",

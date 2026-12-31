@@ -6,6 +6,7 @@ publish = false
 license = { workspace = true }
 
 [dependencies]
+async-trait = "0.1"
 durable-client = { workspace = true }
 durable-runtime = { workspace = true }
 

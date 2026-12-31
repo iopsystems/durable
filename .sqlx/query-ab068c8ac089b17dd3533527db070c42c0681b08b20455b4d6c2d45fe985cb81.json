@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT (\n                EXISTS(\n                    SELECT 1\n                     FROM durable.task\n                    WHERE state IN ('ready', 'active')\n                      AND running_on IS NULL\n                )\n                OR EXISTS(\n                    SELECT 1\n                     FROM durable.task\n                    WHERE state = 'ready'\n                      AND running_on = $1\n                )\n            ) as \"exists!\"\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ab068c8ac089b17dd3533527db070c42c0681b08b20455b4d6c2d45fe985cb81"
+}

@@ -336,13 +336,24 @@ impl Storage for PgStorage {
         conn: &mut PgConnection,
         worker_id: i64,
     ) -> sqlx::Result<bool> {
+        // This is two separate EXISTS clauses so that each of them can use the
+        // task_queue index. With a single one using OR, postgres overestimates
+        // how many rows match and ends up scanning the entire task table.
         sqlx::query_scalar!(
             r#"
-            SELECT EXISTS(
-                SELECT 1
-                 FROM durable.task
-                WHERE (state IN ('ready', 'active') AND running_on IS NULL)
-                   OR (state = 'ready' AND running_on = $1)
+            SELECT (
+                EXISTS(
+                    SELECT 1
+                     FROM durable.task
+                    WHERE state IN ('ready', 'active')
+                      AND running_on IS NULL
+                )
+                OR EXISTS(
+                    SELECT 1
+                     FROM durable.task
+                    WHERE state = 'ready'
+                      AND running_on = $1
+                )
             ) as "exists!"
             "#,
             worker_id
@@ -358,10 +369,17 @@ impl Storage for PgStorage {
     ) -> sqlx::Result<PgQueryResult> {
         sqlx::query!(
             "
+            WITH released AS (
+                SELECT id
+                 FROM durable.task
+                WHERE state = 'ready'
+                  AND running_on = $1
+                FOR NO KEY UPDATE SKIP LOCKED
+            )
             UPDATE durable.task
               SET running_on = NULL
-            WHERE state = 'ready'
-              AND running_on = $1
+             FROM released
+            WHERE released.id = task.id
             ",
             worker_id
         )

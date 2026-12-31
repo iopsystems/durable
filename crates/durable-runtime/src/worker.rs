@@ -957,7 +957,10 @@ impl Worker {
             };
 
             // Clean up any tasks that have completed already.
-            while self.tasks.try_join_next().is_some() {}
+            let mut completed = matches!(event, LoopEvent::TaskComplete);
+            while self.tasks.try_join_next().is_some() {
+                completed = true;
+            }
 
             let _guard = self
                 .shared
@@ -967,15 +970,15 @@ impl Worker {
                 })
                 .await;
 
+            // This needs to happen no matter which event we got. The tasks
+            // cleaned up above don't get a TaskComplete event of their own.
+            if completed && self.blocked {
+                self.spawn_new_tasks(&tx).await?;
+            }
+
             let event = match event {
                 LoopEvent::Event(event) => event,
-                LoopEvent::TaskComplete => {
-                    if self.blocked {
-                        self.spawn_new_tasks(&tx).await?;
-                    }
-
-                    continue;
-                }
+                LoopEvent::TaskComplete => continue,
                 LoopEvent::RetryClaim => {
                     self.spawn_new_tasks(&tx).await?;
                     continue;
@@ -1097,12 +1100,13 @@ impl Worker {
             .has_claimable_tasks(&mut tx, self.worker_id)
             .await?
         {
-            // There was room for more tasks but some were left behind, so their
-            // rows must have been locked by another transaction. That
-            // transaction may not emit an event when it commits: for example,
-            // inserting a notification for a task that is already ready still
-            // locks its row. We have already used up the event for the task
-            // becoming ready so nothing else would tell us to look again.
+            // There was room for more tasks but some were left behind. Unless
+            // they only just became ready, that means their rows were locked by
+            // another transaction. That transaction may not emit an event when
+            // it commits: for example, inserting a notification for a task that
+            // is already ready still locks its row. We have already used up the
+            // event for the task becoming ready so nothing else would tell us
+            // to look again.
             self.claim_retry = Some(ClaimRetry::next(self.claim_retry, self.shared.clock.now()));
         } else {
             self.claim_retry = None;
