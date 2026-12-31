@@ -410,6 +410,7 @@ impl WorkerBuilder {
             worker_id: -1,
             tasks: JoinSet::new(),
             blocked: false,
+            claim_retry: None,
 
             active_tasks: metrics::gauge!("durable.active_tasks"),
         })
@@ -439,6 +440,44 @@ impl WorkerHandle {
     }
 }
 
+/// When to next retry claiming tasks whose rows were locked.
+#[derive(Copy, Clone, Debug)]
+struct ClaimRetry {
+    at: DateTime<Utc>,
+    backoff: Duration,
+}
+
+impl ClaimRetry {
+    const MIN_BACKOFF: Duration = Duration::from_millis(50);
+    const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+    /// Schedule the next retry, backing off if `prev` was also a retry.
+    fn next(prev: Option<Self>, now: DateTime<Utc>) -> Self {
+        let backoff = match prev {
+            // An event caused this claim before the retry was due, so the retry
+            // stays where it is.
+            Some(prev) if now < prev.at => return prev,
+            Some(prev) => (prev.backoff * 2).min(Self::MAX_BACKOFF),
+            None => Self::MIN_BACKOFF,
+        };
+
+        Self {
+            at: now + backoff,
+            backoff,
+        }
+    }
+
+    /// How long to wait until the retry is due.
+    ///
+    /// This never exceeds the backoff, even if the clock goes backwards.
+    fn delay(&self, now: DateTime<Utc>) -> Duration {
+        (self.at - now)
+            .to_std()
+            .unwrap_or_default()
+            .min(self.backoff)
+    }
+}
+
 struct ProgramCache {
     id: i64,
     value: Arc<Cached<Component, ClonableAnyhowError>>,
@@ -452,6 +491,9 @@ pub struct Worker {
     worker_id: i64,
     tasks: JoinSet<()>,
     blocked: bool,
+
+    /// Set when the last claim skipped a task because its row was locked.
+    claim_retry: Option<ClaimRetry>,
 
     /// A metric tracking how many tasks are currently active on this worker.
     active_tasks: Gauge,
@@ -896,18 +938,29 @@ impl Worker {
         self.spawn_new_tasks(&tx).await?;
         self.load_leader_id().await?;
 
+        let clock = self.shared.clock.clone();
+
         'outer: loop {
+            let retry_delay = self
+                .claim_retry
+                .map(|retry| retry.delay(clock.now()))
+                .unwrap_or_default();
+
             let event = tokio::select! {
                 biased;
 
                 _ = shutdown.as_mut() => break 'outer,
                 _ = self.tasks.join_next(), if !self.tasks.is_empty() => LoopEvent::TaskComplete,
                 id = rx.recv() => LoopEvent::TaskFailed(id.expect("failed task channel closed unexpectedly")),
+                _ = clock.sleep(retry_delay), if self.claim_retry.is_some() => LoopEvent::RetryClaim,
                 event = self.event_source.next() => LoopEvent::Event(event?),
             };
 
             // Clean up any tasks that have completed already.
-            while self.tasks.try_join_next().is_some() {}
+            let mut completed = matches!(event, LoopEvent::TaskComplete);
+            while self.tasks.try_join_next().is_some() {
+                completed = true;
+            }
 
             let _guard = self
                 .shared
@@ -917,13 +970,17 @@ impl Worker {
                 })
                 .await;
 
+            // This needs to happen no matter which event we got. The tasks
+            // cleaned up above don't get a TaskComplete event of their own.
+            if completed && self.blocked {
+                self.spawn_new_tasks(&tx).await?;
+            }
+
             let event = match event {
                 LoopEvent::Event(event) => event,
-                LoopEvent::TaskComplete => {
-                    if self.blocked {
-                        self.spawn_new_tasks(&tx).await?;
-                    }
-
+                LoopEvent::TaskComplete => continue,
+                LoopEvent::RetryClaim => {
+                    self.spawn_new_tasks(&tx).await?;
                     continue;
                 }
                 LoopEvent::TaskFailed(id) => {
@@ -1009,6 +1066,8 @@ impl Worker {
         let max_tasks = self.shared.config.max_tasks;
         let allowed = max_tasks.saturating_sub(self.tasks.len());
         if allowed == 0 {
+            // We are blocked, so a task completing will trigger the next claim.
+            self.claim_retry = None;
             return Ok(());
         }
 
@@ -1034,6 +1093,23 @@ impl Worker {
                 .await?;
 
             self.blocked = true;
+            self.claim_retry = None;
+        } else if self
+            .shared
+            .storage
+            .has_claimable_tasks(&mut tx, self.worker_id)
+            .await?
+        {
+            // There was room for more tasks but some were left behind. Unless
+            // they only just became ready, that means their rows were locked by
+            // another transaction. That transaction may not emit an event when
+            // it commits: for example, inserting a notification for a task that
+            // is already ready still locks its row. We have already used up the
+            // event for the task becoming ready so nothing else would tell us
+            // to look again.
+            self.claim_retry = Some(ClaimRetry::next(self.claim_retry, self.shared.clock.now()));
+        } else {
+            self.claim_retry = None;
         }
 
         tx.commit().await?;
@@ -1485,6 +1561,8 @@ enum LoopEvent {
     Event(Event),
     TaskComplete,
     TaskFailed(i64),
+    /// It is time to retry claiming tasks whose rows were locked.
+    RetryClaim,
 }
 
 fn find_sqlx_error(error: &anyhow::Error) -> Option<&sqlx::Error> {
@@ -1535,7 +1613,7 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
 
-    use super::{next_backoff, next_wakeup_delay};
+    use super::{next_backoff, next_wakeup_delay, ClaimRetry};
 
     #[test]
     fn next_backoff_doubles_until_clamped() {
@@ -1599,6 +1677,45 @@ mod tests {
         assert_eq!(
             next_wakeup_delay(now, now - chrono::Duration::seconds(60), margin),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn claim_retry_backs_off_to_the_maximum() {
+        let mut now = Utc::now();
+        let mut retry = ClaimRetry::next(None, now);
+        assert_eq!(retry.delay(now), ClaimRetry::MIN_BACKOFF);
+
+        for _ in 0..10 {
+            let prev = retry;
+            now = prev.at;
+            retry = ClaimRetry::next(Some(prev), now);
+            assert_eq!(
+                retry.delay(now),
+                (prev.backoff * 2).min(ClaimRetry::MAX_BACKOFF)
+            );
+        }
+
+        assert_eq!(retry.delay(now), ClaimRetry::MAX_BACKOFF);
+    }
+
+    #[test]
+    fn claim_retry_is_not_postponed_by_other_claims() {
+        let now = Utc::now();
+        let retry = ClaimRetry::next(None, now);
+        let later = now + ClaimRetry::MIN_BACKOFF / 2;
+
+        assert_eq!(ClaimRetry::next(Some(retry), later).at, retry.at);
+    }
+
+    #[test]
+    fn claim_retry_delay_is_bounded_when_the_clock_goes_backwards() {
+        let now = Utc::now();
+        let retry = ClaimRetry::next(None, now);
+
+        assert_eq!(
+            retry.delay(now - chrono::Duration::hours(1)),
+            ClaimRetry::MIN_BACKOFF
         );
     }
 }

@@ -161,7 +161,21 @@ pub(crate) trait Storage: Send + Sync + 'static {
         allowed: i64,
     ) -> sqlx::Result<Vec<TaskData>>;
 
+    /// Check whether there are any tasks that `worker_id` could claim.
+    ///
+    /// Unlike [`claim_tasks`](Self::claim_tasks) this includes tasks whose rows
+    /// are locked by another transaction.
+    async fn has_claimable_tasks(
+        &self,
+        conn: &mut PgConnection,
+        worker_id: i64,
+    ) -> sqlx::Result<bool>;
+
     /// Used when a worker hits its capacity before committing a claim.
+    ///
+    /// Tasks whose rows are locked by another transaction are left as they are.
+    /// They remain assigned to `worker_id`, which will claim them once it has
+    /// capacity again.
     async fn release_owned_ready_tasks(
         &self,
         conn: &mut PgConnection,

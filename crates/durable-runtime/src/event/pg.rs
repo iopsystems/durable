@@ -21,6 +21,11 @@ pub const CHANNELS: [&str; 4] = [
 /// [`Event::Lagged`].
 pub struct PgEventSource {
     listener: sqlx::postgres::PgListener,
+
+    /// Set from when the connection is lost until [`Event::Lagged`] has been
+    /// returned. The future returned by [`next`](EventSource::next) may be
+    /// dropped while it is reconnecting, so this can't be a local variable.
+    lagged: bool,
 }
 
 impl PgEventSource {
@@ -28,9 +33,16 @@ impl PgEventSource {
     pub async fn new(pool: &sqlx::PgPool) -> sqlx::Result<Self> {
         let mut listener = sqlx::postgres::PgListener::connect_with(pool).await?;
 
+        // Have try_recv report a lost connection right away. Otherwise, it
+        // reconnects first and dropping its future while it does so would lose
+        // track of the fact that the connection was ever lost.
+        listener.eager_reconnect(false);
         listener.listen_all(CHANNELS).await?;
 
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            lagged: false,
+        })
     }
 }
 
@@ -52,6 +64,16 @@ impl EventSource for PgEventSource {
         }
 
         loop {
+            if self.lagged {
+                while let Err(e) = sqlx::query("SELECT 1").execute(&mut self.listener).await {
+                    tracing::warn!("listener received an error: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+
+                self.lagged = false;
+                return Ok(Event::Lagged);
+            }
+
             break match self.listener.try_recv().await {
                 Ok(Some(event)) => {
                     tracing::trace!("received event {}: {}", event.channel(), event.payload());
@@ -75,25 +97,13 @@ impl EventSource for PgEventSource {
                     }
                 }
                 Ok(None) => {
-                    while let Err(e) = sqlx::query("SELECT 1").execute(&mut self.listener).await {
-                        tracing::warn!("listener received an error: {e}");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-
-                    Ok(Event::Lagged)
+                    self.lagged = true;
+                    continue;
                 }
-                Err(mut e) => {
-                    loop {
-                        tracing::warn!("listener received an error: {e}");
-
-                        match sqlx::query("SELECT 1").execute(&mut self.listener).await {
-                            Ok(_) => break,
-                            Err(err) => e = err,
-                        }
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-
-                    Ok(Event::Lagged)
+                Err(e) => {
+                    tracing::warn!("listener received an error: {e}");
+                    self.lagged = true;
+                    continue;
                 }
             };
         }

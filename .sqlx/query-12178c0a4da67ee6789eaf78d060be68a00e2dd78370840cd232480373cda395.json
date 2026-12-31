@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH released AS (\n                SELECT id\n                 FROM durable.task\n                WHERE state = 'ready'\n                  AND running_on = $1\n                FOR NO KEY UPDATE SKIP LOCKED\n            )\n            UPDATE durable.task\n              SET running_on = NULL\n             FROM released\n            WHERE released.id = task.id\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12178c0a4da67ee6789eaf78d060be68a00e2dd78370840cd232480373cda395"
+}

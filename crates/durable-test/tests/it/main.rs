@@ -4,6 +4,7 @@ use anyhow::Context;
 use durable_client::{DurableClient, Program, ProgramOptions};
 
 mod basic;
+mod capacity;
 mod dst_notify;
 mod http;
 mod logs;
