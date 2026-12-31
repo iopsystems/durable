@@ -197,7 +197,10 @@ async fn stale_execution_does_not_record_events(pool: sqlx::PgPool) -> anyhow::R
         .launch("stale commit", &program, &serde_json::json!(null))
         .await?;
 
+    // The task records the deadline of its wait before it starts waiting. Let
+    // that happen first so that it is not mistaken for a stale event.
     wait_until_active(&pool, task.id()).await?;
+    wait_for_events(&pool, task.id(), 1).await?;
 
     let other = insert_other_worker(&pool).await?;
     reassign(&pool, task.id(), other).await?;
@@ -212,7 +215,7 @@ async fn stale_execution_does_not_record_events(pool: sqlx::PgPool) -> anyhow::R
             .fetch_one(&pool)
             .await?;
     assert_eq!(
-        recorded, 0,
+        recorded, 1,
         "a stale execution recorded an event for a task owned by another worker"
     );
     assert_eq!(
