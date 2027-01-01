@@ -194,9 +194,6 @@ impl Storage for PgStorage {
         // this statement commits, which would violate the foreign key on
         // running_on. Workers that are already being deleted are skipped.
         //
-        // Tasks are locked in id order so that this doesn't deadlock with
-        // unwedge_stuck_notifications.
-        //
         // Tasks whose rows are locked are skipped. The lock usually belongs to
         // a transaction that is inserting a notification for the task, which
         // wakes it up as well. Waiting for it here can deadlock, because such
@@ -278,11 +275,9 @@ impl Storage for PgStorage {
         &self,
         conn: &mut PgConnection,
     ) -> sqlx::Result<PgQueryResult> {
-        // Tasks are locked in id order so that this doesn't deadlock with
-        // wake_suspended_tasks.
-        //
         // Tasks whose rows are locked are skipped, for the same reason as in
-        // wake_suspended_tasks. They are picked up by the next pass.
+        // wake_suspended_tasks. If they are still stuck then the next pass,
+        // ten minutes later, picks them up.
         sqlx::query!(
             r#"
             WITH selected AS (

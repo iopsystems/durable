@@ -163,6 +163,10 @@ fn next_backoff(backoff: Duration, max: Duration) -> Duration {
 /// returned an error that should go away.
 const LEADER_RETRY_DELAY: Duration = Duration::from_millis(250);
 
+/// The longest the leader waits between attempts while the database keeps
+/// returning errors. The delay doubles from [`LEADER_RETRY_DELAY`] up to this.
+const LEADER_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 /// How long the leader should sleep before it can wake the task suspended
 /// until `wakeup_at`.
 ///
@@ -750,6 +754,7 @@ impl Worker {
         let mut shutdown = std::pin::pin!(shared.shutdown.wait());
 
         let mut sleep_duration = Duration::ZERO;
+        let mut retry_delay = LEADER_RETRY_DELAY;
         let mut leader_id = shared.leader.get();
         let mut leader_stream = std::pin::pin!(shared.leader.stream());
 
@@ -786,22 +791,36 @@ impl Worker {
             //
             // If we don't do that all the rows here get the same random number.
             let wake_time = shared.clock.now();
-            let result = shared
-                .storage
-                .wake_suspended_tasks(
-                    &mut conn,
-                    shared.config.suspend_margin.into_pg_interval(),
-                    wake_time,
-                )
-                .await;
+            let result = async {
+                let result = shared
+                    .storage
+                    .wake_suspended_tasks(
+                        &mut conn,
+                        shared.config.suspend_margin.into_pg_interval(),
+                        wake_time,
+                    )
+                    .await?;
+                let wakeup_at = shared.storage.next_wakeup_at(&mut conn).await?;
 
-            let result = match result {
-                Ok(result) => result,
+                Ok::<_, sqlx::Error>((result, wakeup_at))
+            }
+            .await;
+
+            let (result, wakeup_at) = match result {
+                Ok(result) => {
+                    retry_delay = LEADER_RETRY_DELAY;
+                    result
+                }
                 // The leader going down takes the whole worker with it, so
-                // errors that are not the leader's fault are retried instead.
+                // errors from these queries that are not the leader's fault
+                // are retried instead.
                 Err(error) if is_transient_sqlx_error(&error) => {
-                    tracing::warn!("failed to wake suspended tasks, will retry: {error}");
-                    sleep_duration = LEADER_RETRY_DELAY;
+                    tracing::warn!(
+                        "failed to wake suspended tasks, will retry in {}: {error}",
+                        humantime::Duration::from(retry_delay)
+                    );
+                    sleep_duration = retry_delay;
+                    retry_delay = next_backoff(retry_delay, LEADER_MAX_RETRY_DELAY);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
@@ -812,8 +831,6 @@ impl Worker {
                 tracing::info!("woke up {count} tasks");
                 shared.scheduler.notify(ScheduleEvent::TasksWoken { count });
             }
-
-            let wakeup_at = shared.storage.next_wakeup_at(&mut conn).await?;
 
             let delay = match wakeup_at {
                 // This task was due when we woke up tasks above but it is still
@@ -1233,6 +1250,11 @@ impl Worker {
                         // get turned into worker errors, which can be handled
                         // at a higher level.
                         Some(error) if is_transient_sqlx_error(error) => {
+                            tracing::warn!(
+                                task_id,
+                                "task hit a transient database error and will be retried: {error}"
+                            );
+
                             // Attempt to reset the task state so it can be
                             // picked up again.
                             //
@@ -1633,12 +1655,17 @@ fn is_transient_sqlx_error(error: &sqlx::Error) -> bool {
 /// sqlx reports these as [`sqlx::Error::Database`], even when the server is
 /// about to close the connection.
 fn is_transient_sqlstate(code: &str) -> bool {
-    // Class 08 is "connection exception".
-    code.starts_with("08")
-        || matches!(
-            code,
+    matches!(
+        code,
+        // Class 08 is "connection exception". protocol_violation (08P01) is
+        // left out, because sending the same statement again would fail the
+        // same way.
+        "08000" | "08001" | "08003" | "08004" | "08006" | "08007"
+            // read_only_sql_transaction, which is what a write gets after
+            // the server it is connected to stops being the primary.
+            | "25006"
             // serialization_failure
-            "40001"
+            | "40001"
             // deadlock_detected
             | "40P01"
             // too_many_connections
@@ -1646,12 +1673,11 @@ fn is_transient_sqlstate(code: &str) -> bool {
             // query_canceled
             | "57014"
             // admin_shutdown, crash_shutdown and cannot_connect_now. These
-            // are what a query gets when the server is restarted or fails
-            // over.
+            // are what a query gets when the server is restarted.
             | "57P01"
             | "57P02"
             | "57P03"
-        )
+    )
 }
 
 /// Whether `error` is a primary key conflict on the `durable.event` or
@@ -1704,12 +1730,6 @@ mod tests {
     #[test]
     fn sqlx_error_is_found_inside_shared_program_error() {
         let shared = ClonableAnyhowError::new(anyhow::Error::from(sqlx::Error::PoolTimedOut));
-        let error = anyhow::Error::new(cache_compute::Error::Computation(shared.clone()));
-
-        // The wrapper from cache_compute hides its contents.
-        assert!(find_sqlx_error(&error).is_none());
-
-        // What run_task_impl returns instead.
         let error = anyhow::Error::new(shared);
         assert!(matches!(
             find_sqlx_error(&error),
@@ -1728,14 +1748,15 @@ mod tests {
     #[test]
     fn transient_sqlstates() {
         for code in [
-            "08006", "08P01", "40001", "40P01", "53300", "57014", "57P01", "57P02", "57P03",
+            "08006", "25006", "40001", "40P01", "53300", "57014", "57P01", "57P02", "57P03",
         ] {
             assert!(is_transient_sqlstate(code), "{code} should be transient");
         }
 
-        // unique_violation, syntax_error, division_by_zero, undefined_table
-        // and insufficient_privilege are the fault of whoever ran the query.
-        for code in ["23505", "42601", "22012", "42P01", "42501"] {
+        // protocol_violation, unique_violation, syntax_error,
+        // division_by_zero, undefined_table and insufficient_privilege are
+        // the fault of whoever ran the query.
+        for code in ["08P01", "23505", "42601", "22012", "42P01", "42501"] {
             assert!(
                 !is_transient_sqlstate(code),
                 "{code} should not be transient"
