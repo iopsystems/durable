@@ -158,6 +158,11 @@ fn next_backoff(backoff: Duration, max: Duration) -> Duration {
     backoff.saturating_mul(2).min(max)
 }
 
+/// How long the leader waits before it tries again to wake up suspended tasks
+/// that it could not wake up, because their rows were locked or the database
+/// returned an error that should go away.
+const LEADER_RETRY_DELAY: Duration = Duration::from_millis(250);
+
 /// How long the leader should sleep before it can wake the task suspended
 /// until `wakeup_at`.
 ///
@@ -780,14 +785,27 @@ impl Worker {
             // row.
             //
             // If we don't do that all the rows here get the same random number.
+            let wake_time = shared.clock.now();
             let result = shared
                 .storage
                 .wake_suspended_tasks(
                     &mut conn,
                     shared.config.suspend_margin.into_pg_interval(),
-                    shared.clock.now(),
+                    wake_time,
                 )
-                .await?;
+                .await;
+
+            let result = match result {
+                Ok(result) => result,
+                // The leader going down takes the whole worker with it, so
+                // errors that are not the leader's fault are retried instead.
+                Err(error) if is_transient_sqlx_error(&error) => {
+                    tracing::warn!("failed to wake suspended tasks, will retry: {error}");
+                    sleep_duration = LEADER_RETRY_DELAY;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
 
             let count = result.rows_affected();
             if count > 0 {
@@ -797,9 +815,20 @@ impl Worker {
 
             let wakeup_at = shared.storage.next_wakeup_at(&mut conn).await?;
 
-            let now = shared.clock.now();
             let delay = match wakeup_at {
-                Some(wakeup_at) => next_wakeup_delay(now, wakeup_at, shared.config.suspend_margin),
+                // This task was due when we woke up tasks above but it is still
+                // suspended, so its row was locked and it was skipped. Whoever
+                // holds the lock is most likely waking the task up, but check
+                // again soon in case they are not.
+                Some(wakeup_at)
+                    if next_wakeup_delay(wake_time, wakeup_at, shared.config.suspend_margin)
+                        .is_zero() =>
+                {
+                    LEADER_RETRY_DELAY
+                }
+                Some(wakeup_at) => {
+                    next_wakeup_delay(shared.clock.now(), wakeup_at, shared.config.suspend_margin)
+                }
                 None => Duration::from_secs(60),
             };
 
@@ -1189,6 +1218,11 @@ impl Worker {
                 Ok(Ok(status)) => status,
                 Ok(Err(error)) => {
                     match find_sqlx_error(&error) {
+                        Some(sqlx::Error::PoolClosed) => {
+                            // Nothing we can do, since we can't make database
+                            // queries.
+                            break TaskStatus::Suspend;
+                        }
                         // These errors are external to the runtime and should
                         // usually be resolvable if the workflow is retried
                         // somewhere else at a later point in time.
@@ -1198,11 +1232,7 @@ impl Worker {
                         // workflow itself. These will (eventually) instead
                         // get turned into worker errors, which can be handled
                         // at a higher level.
-                        Some(
-                            sqlx::Error::PoolTimedOut
-                            | sqlx::Error::WorkerCrashed
-                            | sqlx::Error::Io(_),
-                        ) => {
+                        Some(error) if is_transient_sqlx_error(error) => {
                             // Attempt to reset the task state so it can be
                             // picked up again.
                             //
@@ -1215,11 +1245,6 @@ impl Worker {
                                 .reset_task_for_retry(&mut conn, task_id, worker_id)
                                 .await?;
 
-                            break TaskStatus::Suspend;
-                        }
-                        Some(sqlx::Error::PoolClosed) => {
-                            // Nothing we can do, since we can't make database
-                            // queries.
                             break TaskStatus::Suspend;
                         }
                         _ => (),
@@ -1434,7 +1459,14 @@ impl Worker {
 
                 Ok(component)
             })
-            .await?;
+            .await
+            .map_err(|error| match error {
+                // The wrapper around a failed computation does not expose the
+                // error as its source, which would hide a database error from
+                // the retry handling in `run_task`.
+                cache_compute::Error::Computation(error) => anyhow::Error::new(error),
+                error => anyhow::Error::new(error),
+            })?;
 
         let events = async {
             let mut conn = shared.pool.acquire().await?;
@@ -1565,8 +1597,61 @@ enum LoopEvent {
     RetryClaim,
 }
 
+/// Find the first [`sqlx::Error`] in the chain of `error`.
+///
+/// This also looks inside a [`ClonableAnyhowError`], which is how an error from
+/// loading a program is shared between the tasks waiting on it.
 fn find_sqlx_error(error: &anyhow::Error) -> Option<&sqlx::Error> {
-    error.chain().filter_map(|e| e.downcast_ref()).next()
+    error.chain().find_map(|e| {
+        if let Some(error) = e.downcast_ref::<sqlx::Error>() {
+            return Some(error);
+        }
+
+        e.downcast_ref::<ClonableAnyhowError>()
+            .and_then(|e| find_sqlx_error(e.inner()))
+    })
+}
+
+/// Whether `error` comes from the state of the database or the connection to
+/// it, and not from anything the task did.
+///
+/// A task that hits one of these is retried, since running it again later
+/// should work.
+fn is_transient_sqlx_error(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed | sqlx::Error::Io(_) => true,
+        sqlx::Error::Database(error) => error
+            .code()
+            .is_some_and(|code| is_transient_sqlstate(&code)),
+        _ => false,
+    }
+}
+
+/// Whether a `SQLSTATE` reported by the server describes a failure that is
+/// expected to go away if the statement is run again later.
+///
+/// sqlx reports these as [`sqlx::Error::Database`], even when the server is
+/// about to close the connection.
+fn is_transient_sqlstate(code: &str) -> bool {
+    // Class 08 is "connection exception".
+    code.starts_with("08")
+        || matches!(
+            code,
+            // serialization_failure
+            "40001"
+            // deadlock_detected
+            | "40P01"
+            // too_many_connections
+            | "53300"
+            // query_canceled
+            | "57014"
+            // admin_shutdown, crash_shutdown and cannot_connect_now. These
+            // are what a query gets when the server is restarted or fails
+            // over.
+            | "57P01"
+            | "57P02"
+            | "57P03"
+        )
 }
 
 /// Whether `error` is a primary key conflict on the `durable.event` or
@@ -1595,13 +1680,7 @@ fn is_recoverable_error(error: &anyhow::Error) -> bool {
     }
 
     if let Some(error) = find_sqlx_error(error) {
-        return matches!(
-            error,
-            sqlx::Error::PoolTimedOut
-                | sqlx::Error::WorkerCrashed
-                | sqlx::Error::Io(_)
-                | sqlx::Error::PoolClosed
-        );
+        return matches!(error, sqlx::Error::PoolClosed) || is_transient_sqlx_error(error);
     }
 
     false
@@ -1613,7 +1692,56 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
 
-    use super::{next_backoff, next_wakeup_delay, ClaimRetry};
+    use super::{
+        find_sqlx_error, is_recoverable_error, is_transient_sqlstate, next_backoff,
+        next_wakeup_delay, ClaimRetry,
+    };
+    use crate::error::ClonableAnyhowError;
+
+    /// An error from loading a program is shared between the tasks waiting on
+    /// it. A database error inside it must still be found, so that those tasks
+    /// are retried and not failed.
+    #[test]
+    fn sqlx_error_is_found_inside_shared_program_error() {
+        let shared = ClonableAnyhowError::new(anyhow::Error::from(sqlx::Error::PoolTimedOut));
+        let error = anyhow::Error::new(cache_compute::Error::Computation(shared.clone()));
+
+        // The wrapper from cache_compute hides its contents.
+        assert!(find_sqlx_error(&error).is_none());
+
+        // What run_task_impl returns instead.
+        let error = anyhow::Error::new(shared);
+        assert!(matches!(
+            find_sqlx_error(&error),
+            Some(sqlx::Error::PoolTimedOut)
+        ));
+        assert!(is_recoverable_error(&error));
+
+        let inner = anyhow::Error::from(sqlx::Error::WorkerCrashed).context("while loading");
+        let error = anyhow::Error::new(ClonableAnyhowError::new(inner)).context("outer");
+        assert!(is_recoverable_error(&error));
+
+        let error = anyhow::Error::new(ClonableAnyhowError::new(anyhow::anyhow!("invalid wasm")));
+        assert!(!is_recoverable_error(&error));
+    }
+
+    #[test]
+    fn transient_sqlstates() {
+        for code in [
+            "08006", "08P01", "40001", "40P01", "53300", "57014", "57P01", "57P02", "57P03",
+        ] {
+            assert!(is_transient_sqlstate(code), "{code} should be transient");
+        }
+
+        // unique_violation, syntax_error, division_by_zero, undefined_table
+        // and insufficient_privilege are the fault of whoever ran the query.
+        for code in ["23505", "42601", "22012", "42P01", "42501"] {
+            assert!(
+                !is_transient_sqlstate(code),
+                "{code} should not be transient"
+            );
+        }
+    }
 
     #[test]
     fn next_backoff_doubles_until_clamped() {

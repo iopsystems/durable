@@ -48,6 +48,11 @@ impl ClonableAnyhowError {
     pub fn new(err: anyhow::Error) -> Self {
         Self(Arc::new(err))
     }
+
+    /// The error that this one was created from.
+    pub fn inner(&self) -> &anyhow::Error {
+        &self.0
+    }
 }
 
 impl fmt::Debug for ClonableAnyhowError {

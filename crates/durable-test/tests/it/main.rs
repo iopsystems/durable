@@ -5,6 +5,7 @@ use durable_client::{DurableClient, Program, ProgramOptions};
 
 mod basic;
 mod capacity;
+mod db_errors;
 mod dst_notify;
 mod http;
 mod logs;
