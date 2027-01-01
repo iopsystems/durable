@@ -28,7 +28,7 @@ decl_oids! {
     const CHAR_ARRAY = 1002;
     const INT8 = 20;
     const INT8_ARRAY = 1016;
-    const INT2 = 20;
+    const INT2 = 21;
     const INT2_ARRAY = 1005;
     const INT4 = 23;
     const INT4_ARRAY = 1007;

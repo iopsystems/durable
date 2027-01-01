@@ -194,8 +194,12 @@ impl Storage for PgStorage {
         // this statement commits, which would violate the foreign key on
         // running_on. Workers that are already being deleted are skipped.
         //
-        // Tasks are locked in id order so that this doesn't deadlock with
-        // unwedge_stuck_notifications.
+        // Tasks whose rows are locked are skipped. The lock usually belongs to
+        // a transaction that is inserting a notification for the task, which
+        // wakes it up as well. Waiting for it here can deadlock, because such
+        // a transaction locks the tasks it notifies in whatever order it
+        // happens to insert the notifications. The leader runs this again
+        // shortly afterwards if a task that was due is still suspended.
         sqlx::query!(
             "
             WITH selected AS (
@@ -204,7 +208,7 @@ impl Storage for PgStorage {
                 WHERE state = 'suspended'
                   AND wakeup_at <= ($2::timestamptz - $1::interval)
                 ORDER BY id ASC
-                FOR NO KEY UPDATE
+                FOR NO KEY UPDATE SKIP LOCKED
             )
             UPDATE durable.task
               SET state = 'ready',
@@ -271,8 +275,9 @@ impl Storage for PgStorage {
         &self,
         conn: &mut PgConnection,
     ) -> sqlx::Result<PgQueryResult> {
-        // Tasks are locked in id order so that this doesn't deadlock with
-        // wake_suspended_tasks.
+        // Tasks whose rows are locked are skipped, for the same reason as in
+        // wake_suspended_tasks. If they are still stuck then the next pass,
+        // ten minutes later, picks them up.
         sqlx::query!(
             r#"
             WITH selected AS (
@@ -286,7 +291,7 @@ impl Storage for PgStorage {
                       AND created_at < NOW() - '10 minutes'::interval
                   ))
                 ORDER BY id ASC
-                FOR NO KEY UPDATE
+                FOR NO KEY UPDATE SKIP LOCKED
             )
             UPDATE durable.task
               SET state = 'ready'

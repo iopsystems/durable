@@ -1026,3 +1026,85 @@ async fn new_leader_skips_departing_worker(pool: sqlx::PgPool) -> anyhow::Result
     guard.handle().shutdown();
     Ok(())
 }
+
+/// Test that the leader does not wait for tasks whose rows are locked.
+///
+/// Scenario: a transaction holds the locks that inserting a notification takes
+/// on some suspended tasks. The leader must wake the other due tasks without
+/// waiting for it, because waiting is what lets the two deadlock, and it must
+/// come back for the locked tasks once they are released.
+#[sqlx::test]
+async fn leader_does_not_wait_for_locked_tasks(pool: sqlx::PgPool) -> anyhow::Result<()> {
+    const TASKS: i64 = 10;
+
+    async fn count(pool: &sqlx::PgPool, state: &str, locked: bool) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*)
+              FROM durable.task
+             WHERE state::text = $1
+               AND (name = 'dst-locked') = $2",
+        )
+        .bind(state)
+        .bind(locked)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    // The tasks never run, so they do not need a valid program.
+    let wasm_id: i64 = sqlx::query_scalar(
+        "INSERT INTO durable.wasm(hash, wasm) VALUES ('\\x00'::bytea, '\\x00'::bytea) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO durable.task(name, state, wakeup_at, wasm, data)
+         SELECT CASE WHEN i % 2 = 0 THEN 'dst-locked' ELSE 'dst-unlocked' END,
+                'suspended', NOW() - interval '1 hour', $1, 'null'
+          FROM generate_series(1, $2) AS i",
+    )
+    .bind(wasm_id)
+    .bind(TASKS)
+    .execute(&pool)
+    .await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT id FROM durable.task WHERE name = 'dst-locked' FOR NO KEY UPDATE")
+        .execute(&mut *tx)
+        .await?;
+
+    let config = Config::new()
+        .max_tasks(0)
+        .suspend_margin(Duration::from_secs(1))
+        .suspend_timeout(Duration::from_secs(1));
+    let guard = durable_test::spawn_worker_with(pool.clone(), config).await?;
+
+    // The unlocked tasks are woken while the others are still locked.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count(&pool, "ready", false).await? != TASKS / 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .expect("the leader should wake unlocked tasks while other tasks are locked")?;
+
+    assert_eq!(count(&pool, "suspended", true).await?, TASKS / 2);
+
+    // Once the locks are released the leader wakes the rest.
+    tx.rollback().await?;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while count(&pool, "ready", true).await? != TASKS / 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .expect("the leader should wake the tasks that were locked once they are released")?;
+
+    let handle = guard.handle();
+    handle.shutdown();
+    guard.await?;
+
+    Ok(())
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            WITH selected AS (\n                SELECT id\n                 FROM durable.task\n                WHERE state = 'suspended'\n                  AND wakeup_at <= ($2::timestamptz - $1::interval)\n                ORDER BY id ASC\n                FOR NO KEY UPDATE SKIP LOCKED\n            )\n            UPDATE durable.task\n              SET state = 'ready',\n                  wakeup_at = NULL,\n                  running_on = (\n                    SELECT id\n                     FROM durable.worker\n                    ORDER BY random() + task.id\n                    LIMIT 1\n                    FOR KEY SHARE SKIP LOCKED\n                  )\n             FROM selected\n            WHERE selected.id = task.id\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Interval",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c76e43b57c51c1bdf555f62a655dee75a6e079c28f43bf68a185a9c486320691"
+}
